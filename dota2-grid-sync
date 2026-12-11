@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+SELF_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s/%s' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" "$(basename "${BASH_SOURCE[0]}")")"
+
+SYNC_ARGS=()
+CMD_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --)
+      shift
+      CMD_ARGS=("$@")
+      break
+      ;;
+    -h|--help|--list-presets|--replace|--dry-run|-q|--quiet|--patch-steam)
+      SYNC_ARGS+=("$1")
+      shift
+      ;;
+    -p|--preset|-u|--url|--userdata|--timeout)
+      SYNC_ARGS+=("$1")
+      [[ $# -ge 2 ]] && { SYNC_ARGS+=("$2"); shift 2; } || shift
+      ;;
+    --preset=*|--url=*|--userdata=*|--timeout=*)
+      SYNC_ARGS+=("$1")
+      shift
+      ;;
+    -*)
+      SYNC_ARGS+=("$1")
+      shift
+      ;;
+    *)
+      CMD_ARGS=("$@")
+      break
+      ;;
+  esac
+done
+
+run_sync() {
+  local py
+  py="$(command -v python3 2>/dev/null || true)"
+  if [[ -z "$py" ]]; then
+    for p in /usr/bin/python3 /usr/local/bin/python3 /run/current-system/sw/bin/python3; do
+      [[ -x "$p" ]] && { py="$p"; break; }
+    done
+  fi
+  if [[ -z "$py" ]]; then
+    echo "dota2-grid-sync: python3 not found" >&2
+    return 1
+  fi
+
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH -u PYTHONHOME -u PYTHONPATH \
+    DOTA2_GRID_SYNC_SELF="$SELF_PATH" \
+    "$py" - "$@" <<'PY'
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SELF_PATH = os.environ.get("DOTA2_GRID_SYNC_SELF", "dota2-grid-sync")
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+
+PRESETS = {
+    "role-tier-list": "https://dota2protracker.com/meta-hero-grids/sync/preset/role-tier-list.json",
+    "d2pt-classic": "https://dota2protracker.com/meta-hero-grids/sync/preset/d2pt-classic.json",
+    "pro-meta": "https://dota2protracker.com/meta-hero-grids/sync/preset/pro-meta.json",
+}
+DEFAULT_PRESET = "role-tier-list"
+MANAGED_PREFIXES = ("d2pt ", "dota2protracker", "pro meta ")
+
+STEAM_USERDATA_PATHS = (
+    ".local/share/Steam/userdata",
+    ".steam/steam/userdata",
+    ".steam/debian-installation/userdata",
+    ".steam/root/userdata",
+    ".var/app/com.valvesoftware.Steam/.local/share/Steam/userdata",
+    ".var/app/com.valvesoftware.Steam/.steam/steam/userdata",
+    "snap/steam/common/.local/share/Steam/userdata",
+)
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dota2-grid-sync"
+
+
+def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def split_csv(items: list[str]) -> list[str]:
+    return [part.strip() for item in items for part in item.split(",") if part.strip()]
+
+
+def resolve_sources(presets: list[str], urls: list[str]) -> list[tuple[str, str]]:
+    preset_tokens = split_csv(presets)
+    url_tokens = split_csv(urls)
+
+    if not preset_tokens and not url_tokens:
+        env_p = os.environ.get("DOTA2_GRID_PRESET", "")
+        env_u = os.environ.get("DOTA2_GRID_URL", "")
+        if env_p or env_u:
+            preset_tokens = split_csv([env_p])
+            url_tokens = split_csv([env_u])
+        else:
+            preset_tokens = [DEFAULT_PRESET]
+
+    sources: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for token in preset_tokens:
+        key = token.lower()
+        keys = list(PRESETS) if key == "all" else [key]
+        for k in keys:
+            if k not in PRESETS:
+                raise ValueError(f"unknown preset: {token} (valid: {', '.join([*PRESETS, 'all'])})")
+            url = PRESETS[k]
+            if url not in seen:
+                seen.add(url)
+                sources.append((k, url))
+
+    for url in url_tokens:
+        if not url.startswith(("https://", "http://")):
+            raise ValueError(f"invalid URL: {url}")
+        if url not in seen:
+            seen.add(url)
+            sources.append((url.rsplit("/", 1)[-1] or url, url))
+
+    return sources
+
+
+def find_userdata_dirs(explicit: list[str]) -> list[Path]:
+    raw = list(explicit)
+    if not raw:
+        env = os.environ.get("STEAM_USERDATA_DIRS") or os.environ.get("STEAM_USERDATA_DIR", "")
+        raw = [p for p in env.split(":") if p.strip()]
+
+    candidates = [Path(os.path.expanduser(p)) for p in raw] if raw else [Path.home() / p for p in STEAM_USERDATA_PATHS]
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for d in candidates:
+        if d.is_dir():
+            real = d.resolve()
+            if real not in seen:
+                seen.add(real)
+                dirs.append(real)
+    return dirs
+
+
+def dota_account_dirs(userdata_dirs: list[Path]) -> list[Path]:
+    accounts: list[Path] = []
+    for udir in userdata_dirs:
+        for entry in sorted(udir.iterdir()):
+            if entry.is_dir() and entry.name.isdigit() and entry.name != "0" and (entry / "570").is_dir():
+                accounts.append(entry)
+    return accounts
+
+
+def validate_grid(data: object) -> dict:
+    if not isinstance(data, dict) or data.get("version") != 3:
+        raise ValueError("unsupported hero grid format")
+    configs = data.get("configs")
+    if not isinstance(configs, list) or not configs:
+        raise ValueError("empty configs list")
+    for cfg in configs:
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("config_name"), str) or not isinstance(cfg.get("categories"), list):
+            raise ValueError("malformed config entry")
+    return data
+
+
+def load_cache(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        return validate_grid(json.loads(path.read_text(encoding="utf-8")))
+    except Exception:
+        return None
+
+
+def fetch_grid(label: str, url: str, timeout: float) -> tuple[dict | None, str]:
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    cache_file = CACHE_DIR / f"{key}.json"
+    etag_file = CACHE_DIR / f"{key}.etag"
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if cache_file.is_file() and etag_file.is_file():
+        etag = etag_file.read_text(encoding="utf-8").strip()
+        if etag:
+            headers["If-None-Match"] = etag
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            parsed = validate_grid(json.loads(raw.decode("utf-8")))
+            atomic_write(cache_file, raw)
+            if resp.headers.get("ETag"):
+                atomic_write(etag_file, (resp.headers["ETag"].strip() + "\n").encode("utf-8"))
+            patch = resp.headers.get("x-d2pt-patch", "")
+            return parsed, f"{label}:200" + (f"/{patch}" if patch else "")
+    except urllib.error.HTTPError as e:
+        cached = load_cache(cache_file)
+        if e.code == 304 and cached is not None:
+            return cached, f"{label}:304"
+        if cached is not None:
+            return cached, f"{label}:http-{e.code}(cache)"
+        print(f"dota2-grid-sync: HTTP {e.code} for {url}", file=sys.stderr)
+        return None, f"{label}:http-{e.code}"
+    except Exception as e:
+        cached = load_cache(cache_file)
+        if cached is not None:
+            return cached, f"{label}:offline(cache)"
+        print(f"dota2-grid-sync: {url}: {e}", file=sys.stderr)
+        return None, f"{label}:error"
+
+
+def load_tracked_names() -> set[str]:
+    state = CACHE_DIR / "state.json"
+    if not state.is_file():
+        return set()
+    try:
+        names = json.loads(state.read_text(encoding="utf-8")).get("managed_names", [])
+        return {n for n in names if isinstance(n, str)}
+    except Exception:
+        return set()
+
+
+def save_tracked_names(names: set[str]) -> None:
+    try:
+        data = json.dumps({"managed_names": sorted(names)[-200:]}, indent=2, ensure_ascii=False) + "\n"
+        atomic_write(CACHE_DIR / "state.json", data.encode("utf-8"))
+    except OSError:
+        pass
+
+
+def merge_grid(remote_configs: list[dict], target: Path, tracked: set[str], replace: bool) -> bytes:
+    remote_names = {c["config_name"] for c in remote_configs}
+    preserved: list[dict] = []
+
+    if not replace and target.is_file():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            for cfg in existing.get("configs", []):
+                if not isinstance(cfg, dict):
+                    continue
+                name = cfg.get("config_name")
+                if not isinstance(name, str) or name in remote_names or name in tracked:
+                    continue
+                if name.strip().lower().startswith(MANAGED_PREFIXES):
+                    continue
+                preserved.append(cfg)
+        except Exception:
+            pass
+
+    merged = {"version": 3, "configs": remote_configs + preserved}
+    return (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def steam_running() -> bool:
+    for proc in ("steam", "steamwebhelper"):
+        if subprocess.run(["pgrep", "-x", proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return True
+    return False
+
+
+def inject_wrapper(launch_opts: str, prefix: str) -> str:
+    cleaned = re.sub(
+        r"(?:^|(?<=\s))(?:\S*/)?dota2-grid-sync"
+        r"(?:\s+(?:(?:-p|--preset|-u|--url|--userdata|--timeout)\s+\S+"
+        r"|--(?:preset|url|userdata|timeout)=\S+|--replace|-q|--quiet))*"
+        r"(?:\s+--)?\s*",
+        "",
+        launch_opts,
+    ).strip()
+    if not cleaned:
+        return f"{prefix} %command%"
+
+    tokens = cleaned.split()
+    i = 0
+    while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+        i += 1
+    env_part = " ".join(tokens[:i])
+    cmd_part = " ".join(tokens[i:])
+    if "%command%" not in cmd_part:
+        cmd_part = f"%command% {cmd_part}".strip()
+    return f"{env_part} {prefix} {cmd_part}".strip()
+
+
+def patch_steam(accounts: list[Path], prefix: str, dry_run: bool) -> int:
+    if not dry_run and steam_running():
+        print("dota2-grid-sync: close Steam first (steam -shutdown) before using --patch-steam", file=sys.stderr)
+        return 1
+
+    patched = unchanged = skipped = 0
+    for acct in accounts:
+        vdf = acct / "config" / "localconfig.vdf"
+        if not vdf.is_file():
+            skipped += 1
+            continue
+
+        raw = vdf.read_bytes()
+        lines = raw.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
+
+        stack: list[str] = []
+        pending: str | None = None
+        found_570 = False
+        launch_idx = close_idx = None
+        launch_val = None
+        indent = "\t\t\t\t\t\t"
+
+        for idx, line in enumerate(lines):
+            s = line.strip()
+            if s == "{":
+                stack.append(pending or "")
+                pending = None
+                if [x.lower() for x in stack[-2:]] == ["apps", "570"]:
+                    found_570 = True
+            elif s == "}":
+                if [x.lower() for x in stack[-2:]] == ["apps", "570"] and close_idx is None:
+                    close_idx = idx
+                if stack:
+                    stack.pop()
+                pending = None
+            else:
+                m = re.findall(r'"((?:\\.|[^"\\])*)"', s)
+                if len(m) == 1:
+                    pending = m[0]
+                elif len(m) >= 2:
+                    if [x.lower() for x in stack[-2:]] == ["apps", "570"]:
+                        ws = line[: len(line) - len(line.lstrip())]
+                        if ws:
+                            indent = ws
+                        if m[0] == "LaunchOptions":
+                            launch_idx, launch_val = idx, m[1]
+                    pending = None
+
+        if not found_570:
+            skipped += 1
+            continue
+
+        new_val = inject_wrapper(launch_val or "", prefix)
+        if launch_idx is not None and launch_val == new_val:
+            unchanged += 1
+            continue
+
+        out = list(lines)
+        if launch_idx is not None and launch_val is not None:
+            out[launch_idx] = out[launch_idx].replace(f'"{launch_val}"', f'"{new_val}"', 1)
+        elif close_idx is not None:
+            eol = "\r\n" if lines[close_idx].endswith("\r\n") else "\n"
+            out.insert(close_idx, f'{indent}"LaunchOptions"\t\t"{new_val}"{eol}')
+        else:
+            skipped += 1
+            continue
+
+        if dry_run:
+            print(f"[dry-run] {acct.name}: {new_val}")
+            patched += 1
+            continue
+
+        bak = vdf.with_name("localconfig.vdf.dota2-grid-sync.bak")
+        mode = vdf.stat().st_mode & 0o777
+        if not bak.exists():
+            atomic_write(bak, raw, mode=mode)
+        atomic_write(vdf, "".join(out).encode("utf-8", errors="surrogateescape"), mode=mode)
+        print(f"patched {acct.name}: {new_val}")
+        patched += 1
+
+    print(f"patched={patched} unchanged={unchanged} skipped={skipped}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="dota2-grid-sync",
+        description="Sync Dota 2 hero grids across all Linux Steam accounts.",
+        epilog=f"Launch options: {SELF_PATH} %command%",
+    )
+    parser.add_argument("-p", "--preset", action="append", default=[], help="role-tier-list, d2pt-classic, pro-meta, or all")
+    parser.add_argument("-u", "--url", action="append", default=[], help="custom Valve v3 hero_grid_config.json URL")
+    parser.add_argument("--list-presets", action="store_true", help="print built-in presets")
+    parser.add_argument("--replace", action="store_true", help="overwrite file without keeping custom grids")
+    parser.add_argument("--userdata", action="append", default=[], help="Steam userdata directory")
+    parser.add_argument("--timeout", type=float, default=float(os.environ.get("DOTA2_GRID_TIMEOUT", "5")), help="HTTP timeout in seconds (default: 5)")
+    parser.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
+    parser.add_argument("--patch-steam", action="store_true", help="add wrapper to Dota 2 LaunchOptions on all accounts (Steam must be closed)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="suppress output")
+    args = parser.parse_args()
+
+    if args.list_presets:
+        for name, url in PRESETS.items():
+            mark = " (default)" if name == DEFAULT_PRESET else ""
+            print(f"{name}{mark}\t{url}")
+        return 0
+
+    try:
+        sources = resolve_sources(args.preset, args.url)
+    except ValueError as e:
+        print(f"dota2-grid-sync: {e}", file=sys.stderr)
+        return 2
+
+    accounts = dota_account_dirs(find_userdata_dirs(args.userdata))
+    if not accounts:
+        print("dota2-grid-sync: no Dota 2 Steam accounts found", file=sys.stderr)
+        return 1
+
+    if args.patch_steam:
+        parts = [SELF_PATH]
+        for p in split_csv(args.preset):
+            parts.extend(["--preset", p])
+        for u in split_csv(args.url):
+            parts.extend(["--url", u])
+        if args.replace:
+            parts.append("--replace")
+        return patch_steam(accounts, " ".join(parts), args.dry_run)
+
+    configs: list[dict] = []
+    seen_names: set[str] = set()
+    statuses: list[str] = []
+
+    for label, url in sources:
+        payload, status = fetch_grid(label, url, max(1.0, args.timeout))
+        statuses.append(status)
+        if payload is None:
+            return 1
+        for cfg in payload["configs"]:
+            if cfg["config_name"] not in seen_names:
+                seen_names.add(cfg["config_name"])
+                configs.append(cfg)
+
+    tracked = load_tracked_names()
+    updated = unchanged = errors = 0
+
+    for acct in accounts:
+        target = acct / "570" / "remote" / "cfg" / "hero_grid_config.json"
+        try:
+            new_bytes = merge_grid(configs, target, tracked, args.replace)
+            if target.is_file() and target.read_bytes() == new_bytes:
+                unchanged += 1
+                continue
+            if args.dry_run:
+                print(f"[dry-run] {target}")
+                updated += 1
+                continue
+            atomic_write(target, new_bytes)
+            updated += 1
+        except Exception as e:
+            errors += 1
+            print(f"dota2-grid-sync: {acct.name}: {e}", file=sys.stderr)
+
+    if not args.dry_run and errors == 0:
+        save_tracked_names(tracked | seen_names)
+
+    if not args.quiet:
+        print(f"synced ({', '.join(statuses)}): grids={len(configs)} updated={updated} unchanged={unchanged} errors={errors}")
+    return 0 if errors == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+}
+
+if [[ ${#CMD_ARGS[@]} -gt 0 ]]; then
+  run_sync --quiet ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"} || true
+  i=0
+  while [[ $i -lt ${#CMD_ARGS[@]} && "${CMD_ARGS[$i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
+    export "${CMD_ARGS[$i]}"
+    i=$((i + 1))
+  done
+  [[ $i -lt ${#CMD_ARGS[@]} ]] && exec "${CMD_ARGS[@]:$i}"
+else
+  run_sync ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"}
+fi
