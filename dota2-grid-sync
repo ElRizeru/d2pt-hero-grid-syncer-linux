@@ -55,9 +55,11 @@ run_sync() {
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -68,6 +70,7 @@ from pathlib import Path
 
 SELF_PATH = os.environ.get("DOTA2_GRID_SYNC_SELF", "dota2-grid-sync")
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+REMOTE_GRID_NAME = b"cfg/hero_grid_config.json"
 
 PRESETS = {
     "role-tier-list": "https://dota2protracker.com/meta-hero-grids/sync/preset/role-tier-list.json",
@@ -90,8 +93,10 @@ STEAM_USERDATA_PATHS = (
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dota2-grid-sync"
 
 
-def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
+def atomic_write(path: Path, data: bytes, mode: int | None = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None and path.exists():
+        mode = path.stat().st_mode & 0o777
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -213,9 +218,9 @@ def fetch_grid(label: str, url: str, timeout: float) -> tuple[dict | None, str]:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             parsed = validate_grid(json.loads(raw.decode("utf-8")))
-            atomic_write(cache_file, raw)
+            atomic_write(cache_file, raw, mode=0o600)
             if resp.headers.get("ETag"):
-                atomic_write(etag_file, (resp.headers["ETag"].strip() + "\n").encode("utf-8"))
+                atomic_write(etag_file, (resp.headers["ETag"].strip() + "\n").encode("utf-8"), mode=0o600)
             patch = resp.headers.get("x-d2pt-patch", "")
             return parsed, f"{label}:200" + (f"/{patch}" if patch else "")
     except urllib.error.HTTPError as e:
@@ -248,7 +253,7 @@ def load_tracked_names() -> set[str]:
 def save_tracked_names(names: set[str]) -> None:
     try:
         data = json.dumps({"managed_names": sorted(names)[-200:]}, indent=2, ensure_ascii=False) + "\n"
-        atomic_write(CACHE_DIR / "state.json", data.encode("utf-8"))
+        atomic_write(CACHE_DIR / "state.json", data.encode("utf-8"), mode=0o600)
     except OSError:
         pass
 
@@ -281,6 +286,133 @@ def steam_running() -> bool:
         if subprocess.run(["pgrep", "-x", proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return True
     return False
+
+
+def remotecache_matches(acct: Path, data: bytes) -> bool:
+    vdf = acct / "570" / "remotecache.vdf"
+    if not vdf.is_file():
+        return False
+    try:
+        text = vdf.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'"cfg/hero_grid_config\.json"\s*\{([^}]*)\}', text, re.IGNORECASE)
+        if not m:
+            return False
+        block = m.group(1)
+        sz = re.search(r'"size"\s+"(\d+)"', block)
+        sha = re.search(r'"sha"\s+"([0-9a-fA-F]+)"', block)
+        if not sz or not sha:
+            return False
+        return int(sz.group(1)) == len(data) and sha.group(1).lower() == hashlib.sha1(data).hexdigest()
+    except OSError:
+        return False
+
+
+def find_steam_api_lib(userdata_dirs: list[Path]) -> Path | None:
+    if platform.machine() != "x86_64":
+        return None
+    rel = Path("steamapps/common/dota 2 beta/game/bin/linuxsteamrt64/libsteam_api.so")
+    roots: list[Path] = []
+    for udir in userdata_dirs:
+        steam_root = udir.parent
+        roots.append(steam_root)
+        lib_vdf = steam_root / "steamapps" / "libraryfolders.vdf"
+        if lib_vdf.is_file():
+            try:
+                text = lib_vdf.read_text(encoding="utf-8", errors="replace")
+                for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+                    roots.append(Path(m.group(1).replace("\\\\", "\\")))
+            except OSError:
+                pass
+    seen: set[Path] = set()
+    for root in roots:
+        candidate = root / rel
+        if candidate not in seen and candidate.is_file():
+            seen.add(candidate)
+            return candidate
+    return None
+
+
+def find_iface_getter(lib: ctypes.CDLL, prefix: str, hi: int, lo: int):
+    for ver in range(hi, lo - 1, -1):
+        fn = getattr(lib, f"{prefix}{ver:03d}", None)
+        if fn is not None:
+            fn.restype = ctypes.c_void_p
+            return fn
+    return None
+
+
+def write_active_via_steam_api(
+    lib_path: Path,
+    payloads: dict[str, bytes],
+    quiet: bool,
+) -> str | None:
+    """Write hero_grid_config.json via ISteamRemoteStorage so Steam's in-memory size cache stays in sync."""
+    os.environ["SteamAppId"] = "570"
+    os.environ["SteamGameId"] = "570"
+
+    saved_fds: tuple[int, int] | None = None
+    if quiet:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            saved_fds = (os.dup(1), os.dup(2))
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+        except OSError:
+            saved_fds = None
+
+    inited = False
+    lib = None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        init_flat = lib.SteamAPI_InitFlat
+        init_flat.argtypes = [ctypes.c_char_p]
+        init_flat.restype = ctypes.c_int
+        if init_flat(ctypes.create_string_buffer(1024)) != 0:
+            return None
+        inited = True
+
+        get_user = find_iface_getter(lib, "SteamAPI_SteamUser_v", 28, 18)
+        get_rs = find_iface_getter(lib, "SteamAPI_SteamRemoteStorage_v", 20, 12)
+        if not get_user or not get_rs:
+            return None
+
+        user = get_user()
+        rs = get_rs()
+        if not user or not rs:
+            return None
+
+        get_steam_id = lib.SteamAPI_ISteamUser_GetSteamID
+        get_steam_id.argtypes = [ctypes.c_void_p]
+        get_steam_id.restype = ctypes.c_uint64
+        acct_id = str(get_steam_id(user) & 0xFFFFFFFF)
+
+        data = payloads.get(acct_id)
+        if data is None:
+            return None
+
+        file_write = lib.SteamAPI_ISteamRemoteStorage_FileWrite
+        file_write.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int32]
+        file_write.restype = ctypes.c_bool
+        if file_write(rs, REMOTE_GRID_NAME, data, len(data)):
+            return acct_id
+        return None
+    except Exception:
+        return None
+    finally:
+        if inited and lib is not None:
+            try:
+                lib.SteamAPI_Shutdown()
+            except Exception:
+                pass
+        if saved_fds is not None:
+            try:
+                os.dup2(saved_fds[0], 1)
+                os.dup2(saved_fds[1], 2)
+                os.close(saved_fds[0])
+                os.close(saved_fds[1])
+            except OSError:
+                pass
 
 
 def inject_wrapper(launch_opts: str, prefix: str) -> str:
@@ -419,7 +551,8 @@ def main() -> int:
         print(f"dota2-grid-sync: {e}", file=sys.stderr)
         return 2
 
-    accounts = dota_account_dirs(find_userdata_dirs(args.userdata))
+    userdata_dirs = find_userdata_dirs(args.userdata)
+    accounts = dota_account_dirs(userdata_dirs)
     if not accounts:
         print("dota2-grid-sync: no Dota 2 Steam accounts found", file=sys.stderr)
         return 1
@@ -449,30 +582,64 @@ def main() -> int:
                 configs.append(cfg)
 
     tracked = load_tracked_names()
+    pending_payloads: dict[str, bytes] = {}
+    disk_targets: dict[str, Path] = {}
+    needs_disk_write: set[str] = set()
     updated = unchanged = errors = 0
 
     for acct in accounts:
         target = acct / "570" / "remote" / "cfg" / "hero_grid_config.json"
         try:
             new_bytes = merge_grid(configs, target, tracked, args.replace)
-            if target.is_file() and target.read_bytes() == new_bytes:
+            disk_same = target.is_file() and target.read_bytes() == new_bytes
+            cloud_same = remotecache_matches(acct, new_bytes)
+            if disk_same and cloud_same:
                 unchanged += 1
                 continue
+            pending_payloads[acct.name] = new_bytes
+            disk_targets[acct.name] = target
+            if not disk_same:
+                needs_disk_write.add(acct.name)
+        except Exception as e:
+            errors += 1
+            print(f"dota2-grid-sync: {acct.name}: {e}", file=sys.stderr)
+
+    steam_written_acct: str | None = None
+    active_guess = max(
+        accounts,
+        key=lambda a: (a / "config" / "localconfig.vdf").stat().st_mtime if (a / "config" / "localconfig.vdf").is_file() else 0.0,
+    ).name
+    if not args.dry_run and (needs_disk_write or active_guess in pending_payloads) and steam_running():
+        lib_path = find_steam_api_lib(userdata_dirs)
+        if lib_path is not None:
+            steam_written_acct = write_active_via_steam_api(lib_path, pending_payloads, args.quiet)
+            if steam_written_acct is not None:
+                updated += 1
+
+    for acct_id, new_bytes in pending_payloads.items():
+        if acct_id == steam_written_acct:
+            continue
+        target = disk_targets[acct_id]
+        if acct_id not in needs_disk_write:
+            unchanged += 1
+            continue
+        try:
             if args.dry_run:
                 print(f"[dry-run] {target}")
                 updated += 1
                 continue
-            atomic_write(target, new_bytes)
+            atomic_write(target, new_bytes, mode=0o644)
             updated += 1
         except Exception as e:
             errors += 1
-            print(f"dota2-grid-sync: {acct.name}: {e}", file=sys.stderr)
+            print(f"dota2-grid-sync: {acct_id}: {e}", file=sys.stderr)
 
     if not args.dry_run and errors == 0:
         save_tracked_names(tracked | seen_names)
 
     if not args.quiet:
-        print(f"synced ({', '.join(statuses)}): grids={len(configs)} updated={updated} unchanged={unchanged} errors={errors}")
+        via = f" steam_api={steam_written_acct}" if steam_written_acct else ""
+        print(f"synced ({', '.join(statuses)}): grids={len(configs)} updated={updated} unchanged={unchanged} errors={errors}{via}")
     return 0 if errors == 0 else 1
 
 
